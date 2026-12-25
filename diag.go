@@ -151,8 +151,8 @@ func diagnose(c *Config) []DiagItem {
 	}
 	if ver != "" && xrayWantsFlat(c) {
 		if old := nestedForeign(c); len(old) > 0 {
-			add("nested", "bad", "Ядро Xray "+ver+" не принимает outbound во вложенной форме (settings.vnext / settings.servers), а она осталась в чужих конфигах: "+strings.Join(old, ", ")+". С ними Xray не запустится, и xsub не сможет применить конфиг. Свои файлы xsub (05_routing.json, 07_xsub.json) уже пишет в новой форме.",
-				"если этот узел уже перенесён в «Резервные узлы» — удалите его из файла; иначе перенесите address, port и учётные поля (id, password, user/pass…) прямо в \"settings\" и уберите \"vnext\"/\"servers\"")
+			add("nested", "bad", "Ядро Xray "+ver+" не принимает outbound во вложенной форме (settings.vnext / settings.servers), а она осталась в чужих конфигах: "+strings.Join(old, ", ")+". С ними Xray не запустится, и xsub не сможет применить конфиг. Свои файлы xsub (05_routing.json, 07_xsub.json) уже пишет в новой форме; чужие переведёт команда ниже (прежние копии — в папке backup/foreign xsub).",
+				"xsub -fix-outbounds && /opt/etc/init.d/S99xsub restart")
 		}
 	}
 	switch {

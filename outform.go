@@ -15,7 +15,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
+	"time"
 )
 
 var outForm = struct {
@@ -198,4 +201,83 @@ func deepCopy(m map[string]any) map[string]any {
 		return m
 	}
 	return out
+}
+
+// fixForeignOutbounds — xsub -fix-outbounds: переводит outbound'ы чужих конфигов
+// Xray (04_outbounds.json XKeen и другие) в плоскую форму, если её требует ядро.
+// Сам по себе xsub чужие файлы не переписывает: это делается только по команде
+// пользователя. Исходный файл сохраняется в backup/, новые outbound'ы перед
+// записью проверяются xray -test. Комментарии в переписанном файле теряются —
+// они остаются в копии. Возвращает строки отчёта.
+func fixForeignOutbounds(c *Config) ([]string, error) {
+	if !xrayWantsFlat(c) {
+		return []string{"ядро Xray принимает вложенную форму — менять нечего"}, nil
+	}
+	files, _ := filepath.Glob(filepath.Join(c.Xray.ConfDir, "*.json"))
+	var report []string
+	for _, f := range files {
+		base := filepath.Base(f)
+		if base == routingFile || base == xsubFile {
+			continue
+		}
+		b, err := os.ReadFile(f)
+		if err != nil {
+			return report, err
+		}
+		var conf map[string]any
+		if json.Unmarshal(stripJSONComments(b), &conf) != nil {
+			continue
+		}
+		obs, _ := conf["outbounds"].([]any)
+		var tags []string
+		for i, o := range obs {
+			m, _ := o.(map[string]any)
+			if m == nil {
+				continue
+			}
+			if cp, warn, ok := convertOutbound(m, true); ok {
+				obs[i] = cp
+				tag, _ := m["tag"].(string)
+				if warn != "" {
+					tag += " (" + warn + ")"
+				}
+				tags = append(tags, tag)
+			}
+		}
+		if len(tags) == 0 {
+			continue
+		}
+		out, err := marshal(conf)
+		if err != nil {
+			return report, err
+		}
+		// Проверяем один этот файл: остальные (и 07_xsub.json, который xsub ещё
+		// не успел переписать) могут быть пока в старой форме.
+		tmp, err := os.MkdirTemp("", "xsub-fix-")
+		if err != nil {
+			return report, err
+		}
+		_ = os.WriteFile(filepath.Join(tmp, base), out, 0o600)
+		err = xrayTest(c, tmp)
+		os.RemoveAll(tmp)
+		if err != nil {
+			return report, fmt.Errorf("%s после перевода не прошёл проверку, файл не изменён: %v", base, err)
+		}
+		bdir := c.path(filepath.Join("backup", "foreign"))
+		if err := os.MkdirAll(bdir, 0o700); err != nil {
+			return report, err
+		}
+		bak := filepath.Join(bdir, base+"."+time.Now().Format("20060102-150405"))
+		if err := os.WriteFile(bak, b, 0o600); err != nil {
+			return report, err
+		}
+		if err := writeAtomic(f, out); err != nil {
+			return report, err
+		}
+		report = append(report, fmt.Sprintf("%s: переведены %s; прежний файл — %s", base, strings.Join(tags, ", "), bak))
+	}
+	if len(report) == 0 {
+		report = append(report, "вложенной формы в чужих конфигах нет — менять нечего")
+	}
+	return report, nil
 }

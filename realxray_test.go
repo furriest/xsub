@@ -143,3 +143,45 @@ func migrateForeignForTest(t *testing.T, c *Config) {
 		}
 	}
 }
+
+// xsub -fix-outbounds: чужой 04_outbounds.json переводится в форму ядра с копией
+// исходного; свой 07_xsub.json не трогается; повторный запуск ничего не меняет.
+func TestRealXrayFixForeignOutbounds(t *testing.T) {
+	c := realXray(t)
+	nestedXsub := `{"outbounds":[{"tag":"node-x","protocol":"vless","settings":{"vnext":[{"address":"a.example","port":443,"users":[{"id":"` + tUUID + `","encryption":"none"}]}]}}]}`
+	writeConf(t, c.Xray.ConfDir, map[string]string{
+		"04_outbounds.json": "// комментарий XKeen\n" + testOutboundsConf,
+		xsubFile:            nestedXsub,
+	})
+	lines, err := fixForeignOutbounds(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Log(lines)
+	if !xrayWantsFlat(c) {
+		return // старое ядро: менять нечего, проверено выводом выше
+	}
+	if old := nestedForeign(c); len(old) != 0 {
+		t.Fatalf("после исправления осталась вложенная форма: %v", old)
+	}
+	dir := t.TempDir()
+	b, _ := os.ReadFile(filepath.Join(c.Xray.ConfDir, "04_outbounds.json"))
+	_ = os.WriteFile(filepath.Join(dir, "04_outbounds.json"), b, 0o600)
+	if err := xrayTest(c, dir); err != nil {
+		t.Fatalf("исправленный 04_outbounds.json ядро не приняло: %v", err)
+	}
+	if x, _ := os.ReadFile(filepath.Join(c.Xray.ConfDir, xsubFile)); string(x) != nestedXsub {
+		t.Fatal("07_xsub.json изменён — свои файлы переписывает apply, не эта команда")
+	}
+	baks, _ := filepath.Glob(c.path("backup/foreign/04_outbounds.json.*"))
+	if len(baks) != 1 {
+		t.Fatalf("копий исходного файла: %d", len(baks))
+	}
+	if orig, _ := os.ReadFile(baks[0]); string(orig) != "// комментарий XKeen\n"+testOutboundsConf {
+		t.Fatal("копия не совпадает с исходным файлом")
+	}
+	again, err := fixForeignOutbounds(c)
+	if err != nil || len(again) != 1 || len(nestedForeign(c)) != 0 {
+		t.Fatalf("повторный запуск: %v %v", again, err)
+	}
+}

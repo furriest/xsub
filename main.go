@@ -222,6 +222,7 @@ func main() {
 	initFlag := flag.Bool("init", false, "создать конфиг и списки по умолчанию (существующие файлы не трогает)")
 	restore := flag.Bool("restore", false, "вернуть конфиги Xray к состоянию до xsub и перезапустить Xray")
 	showVer := flag.Bool("version", false, "показать версию")
+	fixOut := flag.Bool("fix-outbounds", false, "перевести outbound'ы в чужих конфигах Xray (04_outbounds.json) в форму, которую требует ядро 26.12.22+")
 	flag.Parse()
 
 	switch {
@@ -236,6 +237,17 @@ func main() {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "xsub:", err)
 		os.Exit(1)
+	}
+	if *fixOut {
+		lines, err := fixForeignOutbounds(c)
+		for _, l := range lines {
+			fmt.Println(l)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "xsub:", err)
+			os.Exit(1)
+		}
+		return
 	}
 	if *restore {
 		if err := restoreOriginals(c); err != nil {
