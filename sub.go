@@ -376,7 +376,12 @@ func nodeCredential(ob map[string]any) string {
 			return anyStr(m["password"])
 		}
 	}
-	return ""
+	// Плоская форма (Xray 25.10+, обязательна с 26.12.22): поля прямо в settings.
+	// Учётные данные те же — тег узла не меняется, когда панель сменит форму.
+	if id := anyStr(st["id"]); id != "" {
+		return id
+	}
+	return anyStr(st["password"])
 }
 
 func hostPort(u *url.URL) (string, int, error) {

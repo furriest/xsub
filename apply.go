@@ -176,6 +176,10 @@ func applyConfig(c *Config, env Env, nodes, fbs []Node, reason string) (changed 
 	if len(lerrs) > 0 {
 		return false, fmt.Errorf("ошибки в списках:\n%s", strings.Join(lerrs, "\n"))
 	}
+	// Обычно узлы уже прошли validateNodes в нужной форме; повторное приведение
+	// ничего не стоит и не даёт записать в конфиг форму, на которой ядро не стартует.
+	flat := xrayWantsFlat(c)
+	nodes, fbs = withOutboundForm(nodes, flat), withOutboundForm(fbs, flat)
 	routing, xsub, err := generate(c, env, nodes, fbs, rs)
 	if err != nil {
 		return false, err
@@ -327,7 +331,11 @@ func testOutbounds(c *Config, nodes []Node) error {
 // отдельным процессом, а на mipsel он занимает секунды. Набор, прошедший целиком,
 // принимается одним запуском, поэтому при одном плохом узле из шестидесяти выходит
 // около десятка запусков вместо шестидесяти.
+//
+// Сначала узлы приводятся к форме outbound, которую принимает установленное ядро
+// (см. outform.go): good — уже в ней, и в конфиг идут именно они.
 func validateNodes(c *Config, nodes []Node) (good []Node, bad []string) {
+	nodes = withOutboundForm(nodes, xrayWantsFlat(c))
 	return bisectNodes(nodes, func(ns []Node) error { return testOutbounds(c, ns) })
 }
 

@@ -143,6 +143,12 @@ func TestFallbacksWithRealXray(t *testing.T) {
 		"04_outbounds.json": testOutboundsConf,
 	})
 	os.WriteFile(c.path("vpn.txt"), []byte("example.com\n"), 0o644)
+	if xrayWantsFlat(c) {
+		if old := nestedForeign(c); len(old) != 2 {
+			t.Fatalf("диагностика вложенной формы в 04_outbounds.json: %v", old)
+		}
+	}
+	migrateForeignForTest(t, c)
 	fbs, err := prepareFallbacks(c, []Fallback{{Import: "vless-reality"}, {Import: "backup-proxy"}, {Link: "http://u:p@proxy.example.com:3128"}})
 	if err != nil {
 		t.Fatal(err)
@@ -157,6 +163,7 @@ func TestFallbacksWithRealXray(t *testing.T) {
 		t.Fatalf("Xray не принял резервы: %v", bad)
 	}
 	nodes, _ := parseSubscription(decodeSubscription([]byte(sampleSub())), parseOpts{sockopt: map[string]any{"mark": 255}})
+	nodes, _ = validateNodes(c, nodes) // как в apply: форма под ядро и отсев непринятого
 	env, _ := scanEnv(c)
 	if _, err := applyConfig(c, env, nodes, good, "тест"); err != nil {
 		t.Fatal(err)

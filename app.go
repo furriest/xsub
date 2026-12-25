@@ -952,7 +952,19 @@ func (a *App) heal() {
 	a.w.say("heal", "heal", "ядро Xray не запущено уже 3 минуты — перезапускаю XKeen")
 	a.mu.Lock()
 	a.xrayGone = 0
+	before := a.written
 	a.mu.Unlock()
+	// Ядро могли обновить, и прежний конфиг ему уже не годится (Xray 26.12.22
+	// не стартовал на вложенной форме outbound). Сначала пересобираем конфиг под
+	// установленное ядро: если он изменился, apply уже перезапустил XKeen сам.
+	if err := a.apply(nodes, "ядро Xray не запущено", false); err == nil {
+		a.mu.Lock()
+		after := a.written
+		a.mu.Unlock()
+		if !bytes.Equal(before[0], after[0]) || !bytes.Equal(before[1], after[1]) {
+			return
+		}
+	}
 	if err := restartXray(a.c); err != nil {
 		lg.Printf("перезапуск не удался: %v", err)
 		return

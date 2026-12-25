@@ -215,6 +215,7 @@ func TestWithRealXray(t *testing.T) {
 	os.WriteFile(c.path(groupListName("g1")), []byte("ext:geosite_itdog.dat:youtube\n"), 0o644)
 	os.WriteFile(c.path(groupListName("g2")), []byte("empty.example\n"), 0o644)
 
+	migrateForeignForTest(t, c)
 	nodes, _ := parseSubscription(decodeSubscription([]byte(sampleSub())), parseOpts{sockopt: map[string]any{"mark": 255}})
 	env, _ := scanEnv(c)
 	if managed(c) {

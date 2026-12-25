@@ -149,6 +149,12 @@ func diagnose(c *Config) []DiagItem {
 		add("conf", "bad", "Конфиги Xray не читаются: "+err.Error(), "")
 		return d
 	}
+	if ver != "" && xrayWantsFlat(c) {
+		if old := nestedForeign(c); len(old) > 0 {
+			add("nested", "bad", "Ядро Xray "+ver+" не принимает outbound во вложенной форме (settings.vnext / settings.servers), а она осталась в чужих конфигах: "+strings.Join(old, ", ")+". С ними Xray не запустится, и xsub не сможет применить конфиг. Свои файлы xsub (05_routing.json, 07_xsub.json) уже пишет в новой форме.",
+				"если этот узел уже перенесён в «Резервные узлы» — удалите его из файла; иначе перенесите address, port и учётные поля (id, password, user/pass…) прямо в \"settings\" и уберите \"vnext\"/\"servers\"")
+		}
+	}
 	switch {
 	case env.InTags["redirect"] && env.InTags["tproxy"]:
 		add("mode", "ok", "Режим XKeen с UDP: TCP и UDP (в том числе QUIC) идут через Xray.", "")
@@ -187,4 +193,41 @@ func diagnose(c *Config) []DiagItem {
 		add("ru", "info", "XKeen исключает российские IP из проксирования: такие сайты пойдут напрямую, даже если они в списке «Через VPN». Управляется командами XKeen: «xkeen -gips» включить, «xkeen -dgips» выключить.", "")
 	}
 	return d
+}
+
+// nestedForeign — outbound'ы во вложенной форме в конфигах Xray, которые пишет не
+// xsub (например, 04_outbounds.json XKeen): «файл: тег». Ядро 26.12.22+ на них
+// не стартует, а переписывать чужие файлы xsub не берётся.
+func nestedForeign(c *Config) []string {
+	files, _ := filepath.Glob(filepath.Join(c.Xray.ConfDir, "*.json"))
+	var out []string
+	for _, f := range files {
+		base := filepath.Base(f)
+		if base == routingFile || base == xsubFile {
+			continue
+		}
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		var conf struct {
+			Outbounds []map[string]any `json:"outbounds"`
+		}
+		if json.Unmarshal(stripJSONComments(b), &conf) != nil {
+			continue
+		}
+		for _, ob := range conf.Outbounds {
+			proto, _ := ob["protocol"].(string)
+			st, _ := ob["settings"].(map[string]any)
+			nk, ok := nestKey[proto]
+			if !ok || st == nil {
+				continue
+			}
+			if _, nested := st[nk.list]; nested {
+				tag, _ := ob["tag"].(string)
+				out = append(out, base+": "+firstNonEmpty(tag, proto))
+			}
+		}
+	}
+	return out
 }

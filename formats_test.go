@@ -193,10 +193,22 @@ func TestAllFormatsRealXray(t *testing.T) {
 		all = append(all, n...)
 	}
 	good, bad := validateNodes(c, all)
-	if len(bad) > 0 {
-		t.Fatalf("Xray не принял %d из %d:\n%s", len(bad), len(all), strings.Join(bad, "\n"))
+	// Отказы, которые решает само ядро, а не xsub: в apply такие узлы
+	// отсеиваются с объяснением. Старые ядра не знают hysteria; 26.12.22+
+	// запрещает VLESS без шифрования к публичному IP.
+	var real []string
+	for _, b := range bad {
+		if strings.Contains(b, "unknown transport protocol: hysteria") ||
+			strings.Contains(b, "without TLS or other encryption is prohibited") {
+			t.Logf("отказ ядра: %s", b)
+			continue
+		}
+		real = append(real, b)
 	}
-	t.Logf("Xray принял все %d узлов", len(good))
+	if len(real) > 0 {
+		t.Fatalf("Xray не принял %d из %d:\n%s", len(real), len(all), strings.Join(real, "\n"))
+	}
+	t.Logf("Xray принял %d из %d узлов", len(good), len(all))
 
 	// заведомо битый узел отсеивается, остальные остаются
 	broken := all[0]

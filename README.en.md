@@ -29,6 +29,7 @@ A single static binary with no dependencies; the web UI is built in.
 ## Requirements
 
 - Keenetic / Netcraze with Entware and [XKeen](https://github.com/jameszeroX/XKeen) with the **Xray** core (`xkeen -xray`).
+- Any Xray core version, including 26.12.22+: xsub picks the outbound form (nested `vnext`/`servers`, or flat, required since 26.12.22) to match the installed core. In your own XKeen files (`04_outbounds.json`) the nested form has to be removed by hand — "Environment" shows where it is left.
 - Architecture: aarch64, armv7, mipsel, mips. **At least 100 MB free** — in practice a USB drive.
 - Space: Xray core ~32 MB, `geoip.dat` + `geosite.dat` ~6 MB, xsub ~8 MB, XKeen with dependencies 3–5 MB. About 50 MB plus headroom for opkg temp files, cache and logs. Built-in storage (usually a 55 MB partition) is not enough.
 - Throughput is CPU-bound (encryption on the router CPU, no acceleration): mips/mipsel — well below line rate, armv7 — in between, aarch64 — the fastest option.
