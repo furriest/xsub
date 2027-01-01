@@ -221,9 +221,9 @@ func TestWithRealXray(t *testing.T) {
 	if managed(c) {
 		t.Fatal("до первого применения xsub не должен считаться управляющим")
 	}
-	changed, err := applyConfig(c, env, nodes, nil, "тест")
-	if err != nil || !changed {
-		t.Fatalf("applyConfig: changed=%v err=%v", changed, err)
+	kind, err := applyConfig(c, env, nodes, nil, "тест")
+	if err != nil || kind != applyRestart {
+		t.Fatalf("applyConfig: kind=%v err=%v", kind, err)
 	}
 	if !managed(c) {
 		t.Fatal("исходные файлы не сохранены")
@@ -236,8 +236,8 @@ func TestWithRealXray(t *testing.T) {
 			os.WriteFile(filepath.Join(k, filepath.Base(f)), b, 0o644)
 		}
 	}
-	if changed, err := applyConfig(c, env, nodes, nil, "повтор"); err != nil || changed {
-		t.Fatalf("повторное применение: changed=%v err=%v", changed, err)
+	if kind, err := applyConfig(c, env, nodes, nil, "повтор"); err != nil || kind != applyNone {
+		t.Fatalf("повторное применение: kind=%v err=%v", kind, err)
 	}
 	if _, err := applyConfig(c, env, nil, nil, "без узлов"); err != nil {
 		t.Fatalf("без узлов: %v", err)

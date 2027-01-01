@@ -29,6 +29,8 @@ type Node struct {
 	Port     int            `json:"port"`
 	Warn     string         `json:"warn,omitempty"`
 	Outbound map[string]any `json:"-"`
+
+	testPort int // порт проверочного входа (assignTestPorts); 0 — по порядку
 }
 
 // fetchURL качает ссылку: сначала напрямую, при неудаче — через VPN (локальный probe-вход Xray).

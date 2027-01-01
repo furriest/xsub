@@ -69,7 +69,9 @@ type Watcher struct {
 	seeded    bool                  // список узлов уже заполнялся хотя бы раз
 	noNet     bool                  // не отвечает ни один direct_urls — проверки приостановлены
 	xrayStart string
-	settling  atomic.Bool // App подбирает узлы после apply — тик пропускается
+	pins      map[string]string // сохранённый ручной выбор: id цели → тег (pins.json)
+	pinsDirty bool              // файл отстал от pins
+	settling  atomic.Bool       // App подбирает узлы после apply — тик пропускается
 
 	pr     prober                 // пробы: настоящее ядро Xray или фейк в тестах
 	notify func(key, text string) // уведомления (Telegram); может быть nil
@@ -78,6 +80,7 @@ type Watcher struct {
 func newWatcher(c *Config) *Watcher {
 	w := &Watcher{c: c, stats: map[string]*NodeStats{}, pr: xrayProbe{c: c}}
 	w.loadStats()
+	w.loadPins()
 	return w
 }
 
@@ -95,10 +98,11 @@ func (w *Watcher) setNodes(nodes, fbs []Node, defs []TargetDef) {
 	for _, m := range w.setNodesLocked(nodes, fbs, defs) {
 		w.say("", "info", m)
 	}
+	w.syncPins()
 }
 
 // setNodesLocked — сама подмена списков; возвращает сообщения об узлах, которых
-// раньше не было. Тестовые порты: узлы с test_port_base, за ними резервы (как в generate).
+// раньше не было. Тестовые порты — те же, что в generate (nodePort).
 func (w *Watcher) setNodesLocked(nodes, fbs []Node, defs []TargetDef) []string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -125,7 +129,7 @@ func (w *Watcher) setNodesLocked(nodes, fbs []Node, defs []TargetDef) []string {
 		}
 		w.stats[n.Tag].Seen = now
 		st.Stats = w.stats[n.Tag]
-		st.TestPort = w.c.Xray.TestPortBase + i
+		st.TestPort = nodePort(w.c, n, i)
 		if st.Fallback {
 			fs = append(fs, st)
 		} else {
@@ -152,13 +156,30 @@ func (w *Watcher) setNodesLocked(nodes, fbs []Node, defs []TargetDef) []string {
 		}
 		if o, ok := oldT[d.ID]; ok {
 			t.Active, t.Pinned, t.Fails, t.LastOK, t.Down, t.lastSelect, t.Slots = o.Active, o.Pinned, o.Fails, o.LastOK, o.Down, o.lastSelect, o.Slots
+		} else {
+			w.restorePin(t)
 		}
 		if t.Active != "" && (!t.allows(t.Active) || w.find(t.Active) == nil) {
-			t.Active, t.Pinned = "", false
+			// Узел больше не подходит: выбрать новый нужно сразу, даже если
+			// прошлый выбор был только что (selectMissing ждёт минуту).
+			t.Active, t.Pinned, t.lastSelect = "", false, time.Time{}
 		}
 		ts = append(ts, t)
 	}
 	w.targets = ts
+	if len(defs) > 0 {
+		// Группы больше нет — её выбор забываем: id достанется следующей новой группе.
+		ids := map[string]bool{}
+		for _, d := range defs {
+			ids[d.ID] = true
+		}
+		for id := range w.pins {
+			if !ids[id] {
+				delete(w.pins, id)
+				w.pinsDirty = true
+			}
+		}
+	}
 	if len(all) > 0 {
 		w.seeded = true
 	}

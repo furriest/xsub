@@ -334,7 +334,7 @@ func generate(c *Config, env Env, nodes, fbs []Node, rs RouteSet) (routing, xsub
 
 	var outbounds []any
 	for i, n := range append(append([]Node(nil), nodes...), fbs...) {
-		inbounds = append(inbounds, socksIn(testTag(n), x.TestPortBase+i))
+		inbounds = append(inbounds, socksIn(testTag(n), nodePort(c, n, i)))
 		outbounds = append(outbounds, n.Outbound)
 	}
 	if ownDir {
@@ -350,7 +350,8 @@ func generate(c *Config, env Env, nodes, fbs []Node, rs RouteSet) (routing, xsub
 	}
 	doc := map[string]any{}
 	if x.ManageAPI {
-		doc["api"] = map[string]any{"tag": "xsub-api", "listen": x.APIListen, "services": []string{"RoutingService"}}
+		// HandlerService — менять узлы и входы на ходу (см. hot.go).
+		doc["api"] = map[string]any{"tag": "xsub-api", "listen": x.APIListen, "services": []string{"RoutingService", "HandlerService"}}
 	}
 	if len(inbounds) > 0 {
 		doc["inbounds"] = inbounds

@@ -12,17 +12,18 @@ XKeen intercepts traffic and runs Xray. xsub manages the contents.
 - Enable **Always send HWID** per subscription to include the device ID in the first request. It is disabled by default; the automatic HWID retry when a response has no suitable nodes remains enabled. The provider may count the router against its device limit.
 - **Nodes as links** — no subscription needed: the "+ Nodes as links" button on the Subscriptions tab, one link per line (`vless://…`, `socks5://user:pass@host:port`, `http://host:port`…). Nothing is downloaded; the nodes work like subscription nodes — in the balancer, groups and under the watchdog. socks5 and http do not encrypt traffic: use them for proxies on your own network or behind another tunnel.
 - **Balancer** `leastPing` + observatory, written to `07_xsub.json`.
-- **Watchdog** checks the active node every minute with a **real download** (32 KB by default — above the block threshold where `generate_204` still passes; configurable). Custom addresses: `watchdog.check_urls`. Switching goes through the Xray API, no core restart.
+- **No core restart:** list, group and node changes are applied through the Xray API, open connections survive. The core is still restarted when there is no other way: first apply, changed XKeen files, updated geo files, an API error. The reason is logged.
+- **Watchdog** checks the active node every minute with a **real download** (32 KB by default — above the block threshold where `generate_204` still passes; configurable). Custom addresses: `watchdog.check_urls`. If `test_url` does not respond, the node is checked against a backup address, so an outage of one site does not look like all nodes failing. Switching goes through the Xray API, no core restart. A manually chosen node survives xsub and router restarts.
 - **Reliability:** spare nodes are download-checked in the background every 30 minutes; 24-hour history; on failure proven nodes are tried first, not the lowest ping.
 - **Switch to a faster node:** when a spare node is no less reliable and faster than the current one by `switch_faster_ms` (default 200; 0 — off), the watchdog switches without waiting for a failure. Both nodes are re-measured back-to-back before switching, so shared channel/CPU noise does not fake the gap. At most once per background cycle.
 - **Fallback nodes:** by link or moved from the XKeen configs; also a fallback via a router interface (`nwg0`, `ovpn_br0` — traffic goes through the Keenetic OS tunnel, bypassing Xray). When the whole subscription fails, the watchdog switches to a fallback and tries to switch back every 10 minutes.
 - **Groups:** a list through a subset of nodes (name filter regex). Each group has its own balancer and watchdog.
 - **"Direct" and "Via VPN" lists** on the web page, remote lists by URL in any popular format (plain, dnsmasq, surge/clash, egern, sing-box; updated daily). Before applying, the config is checked with `xray -test`; on error nothing changes.
 - **"Where will this site go?"** — a domain, link or IP shows the matching rule, list and node (including `.dat` categories).
-- **Self-healing:** replaced `05_routing.json`/`07_xsub.json` are restored; if the core is gone for 3 minutes, XKeen is restarted (mihomo is left alone).
+- **Self-healing:** replaced `05_routing.json`/`07_xsub.json` are restored; when other Xray configs change (say, `direct` is removed from `04_outbounds.json`), the xsub config is rebuilt; if the core is gone for 3 minutes, XKeen is restarted (mihomo is left alone).
 - **Telegram notifications:** switches, down/recovery, subscription or traffic expiry, self-healing, new versions. When Telegram is blocked, messages go via VPN. Messages are prefixed with the device hostname.
 - **History** of switches and 24-hour availability per node and group; one-file backup and restore; one-click update; RU/EN interface.
-- **Geo files:** daily update of [itdoginfo/allow-domains](https://github.com/itdoginfo/allow-domains) (`geosite_itdog.dat`).
+- **Geo files:** daily update of [itdoginfo/allow-domains](https://github.com/itdoginfo/allow-domains) (`geosite_itdog.dat`). Xray is restarted only if some config refers to the updated file.
 
 A single static binary with no dependencies; the web UI is built in.
 
@@ -157,11 +158,13 @@ Most settings are on the page (Settings tab); they are stored in `/opt/etc/xsub/
 | `ui_allow_hosts` | — | allowed Host header names (DNS rebinding protection) |
 | `xray.restart_cmd` | `xkeen -restart` | core restart |
 | `xray.template_tag` | — | outbound to copy sockopt (mark) from |
-| `xray.manage_api` | `true` | `false` if you configured the Xray API yourself (`RoutingService` at `xray.api_listen`) |
+| `xray.manage_api` | `true` | `false` if you configured the Xray API yourself (`RoutingService` at `xray.api_listen`; node changes then restart the core) |
+| `xray.observatory_interval` | `10m` | how often the core itself probes nodes (only for Xray auto-selection, the watchdog does the real checks) |
 | `xray.fallback_tag` | — | legacy: fallback outbound from the XKeen configs; prefer "Fallback nodes" in the UI |
 | `watchdog.interval_sec` | `60` | watchdog tick |
 | `watchdog.fails_to_switch` | `2` | consecutive failures before switching |
 | `watchdog.test_url`, `test_bytes` | Cloudflare, `32768` | what to download for checks (`{bytes}` is substituted) |
+| `watchdog.backup_test_urls` | `proof.ovh.net` | backup addresses when `test_url` fails; `[]` disables. Empty by default with a custom `test_url` |
 | `watchdog.check_urls` | — | addresses that must also open through the node |
 | `watchdog.latency_url` | `gstatic.com/generate_204` | latency probe; falls back to `test_url` when unreachable |
 | `watchdog.switch_faster_ms` | `200` | switch to a faster spare at a ≥ N ms gap (0 — off; once per cycle; both nodes re-measured before switching) |
@@ -173,7 +176,7 @@ Most settings are on the page (Settings tab); they are stored in `/opt/etc/xsub/
 | `update_repo` | `furriest/xsub` | update source |
 | `geo.files` | itdoginfo | geo files to download into `xray.assetdir` |
 
-Subscriptions, groups, fallbacks and lists are files next to `config.json` (`subscriptions.json`, `groups.json`, `fallbacks.json`, `vpn.txt`, `direct.txt`, `group-*.txt`), exported and imported by the Backup buttons. Subscription links are secrets: mode `0600`, never logged.
+Subscriptions, groups, fallbacks and lists are files next to `config.json` (`subscriptions.json`, `groups.json`, `fallbacks.json`, `vpn.txt`, `direct.txt`, `group-*.txt`), exported and imported by the Backup buttons. Manually chosen nodes are kept in `pins.json` (not part of the backup). Subscription links are secrets: mode `0600`, never logged.
 
 Storage is written only on changes: a new subscription body, list edits, geo files, Xray config changes. The log (`/tmp` by default) rotates at `log_max_kb` (current + `.old`); the last 80 lines are on the page.
 

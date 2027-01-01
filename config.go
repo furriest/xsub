@@ -70,9 +70,12 @@ type XrayConfig struct {
 }
 
 type WatchConfig struct {
-	Enabled        bool     `json:"enabled"`
-	IntervalSec    int      `json:"interval_sec"`
-	TestURL        string   `json:"test_url"`   // {bytes} заменяется на test_bytes
+	Enabled     bool   `json:"enabled"`
+	IntervalSec int    `json:"interval_sec"`
+	TestURL     string `json:"test_url"` // {bytes} заменяется на test_bytes
+	// Запасные адреса проверки, если с test_url не скачалось. Без параметра — свой
+	// запасной, но только при стандартном test_url; [] — не использовать.
+	BackupTestURLs []string `json:"backup_test_urls"`
 	TestBytes      int64    `json:"test_bytes"` // сколько должно скачаться, чтобы узел считался рабочим
 	TimeoutSec     int      `json:"timeout_sec"`
 	FailsToSwitch  int      `json:"fails_to_switch"`
@@ -121,6 +124,11 @@ type GeoConfig struct {
 	IntervalHours int       `json:"interval_hours"`
 }
 
+const (
+	defaultTestURL   = "https://speed.cloudflare.com/__down?bytes={bytes}"
+	defaultBackupURL = "https://proof.ovh.net/files/10Mb.dat"
+)
+
 func defaultConfig() *Config {
 	return &Config{
 		Listen:           "0.0.0.0:8099",
@@ -143,12 +151,12 @@ func defaultConfig() *Config {
 			DirectTag:          "direct",
 			ForceProxyInbounds: []string{"force-proxy-redirect", "force-proxy-tproxy"},
 			ObservatoryURL:     "https://www.gstatic.com/generate_204",
-			ObservatoryEvery:   "2m",
+			ObservatoryEvery:   "10m", // узлы проверяет сторож; observatory — только для автовыбора самим Xray
 		},
 		Watch: WatchConfig{
 			Enabled:            true,
 			IntervalSec:        60,
-			TestURL:            "https://speed.cloudflare.com/__down?bytes={bytes}",
+			TestURL:            defaultTestURL,
 			TestBytes:          32 << 10, // известная блокировка срабатывает на 16–20 КБ
 			TimeoutSec:         10,
 			LatencyTimeoutSec:  5,
@@ -291,6 +299,11 @@ func loadConfig(path string) (*Config, error) {
 	}
 	if c.Geo.IntervalHours < 1 {
 		c.Geo.IntervalHours = 24
+	}
+	// Свой test_url мог быть выбран нарочно (проверять именно этот сайт) — подменять
+	// его запасным без спроса нельзя.
+	if c.Watch.BackupTestURLs == nil && c.Watch.TestURL == defaultTestURL {
+		c.Watch.BackupTestURLs = []string{defaultBackupURL}
 	}
 	if c.Watch.TestBytes < 1024 {
 		c.Watch.TestBytes = 32 << 10

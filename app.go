@@ -44,6 +44,7 @@ type App struct {
 	badNodes  []string
 	listWarns []string
 	written   [2][]byte // что xsub последний раз записал в 05_routing.json и 07_xsub.json
+	foreign   string    // отпечаток чужих конфигов Xray при последнем применении
 	xrayGone  int       // сколько проверок подряд ядро не запущено
 	latest    string    // последняя версия на GitHub
 
@@ -228,6 +229,14 @@ func (a *App) settle(r *settleReq) {
 		return // пока ждали, ядро перезапустили снова — закрепит следующий проход
 	}
 	if r.restart {
+		coreBase(a.c) // новое ядро поднялось — запомнить, с чем оно запущено
+	}
+	// Узлы ещё не закреплялись: xsub перезапустился, а ядро и конфиг прежние.
+	// Сохранённый ручной выбор нужно вернуть и в этом случае.
+	a.w.mu.Lock()
+	unpinned := a.w.xrayStart == ""
+	a.w.mu.Unlock()
+	if r.restart || (unpinned && xrayStartTime(a.c) != "") {
 		a.w.repin(r.reason)
 	}
 	a.w.selectMissing(r.reason)
@@ -256,9 +265,20 @@ func (a *App) waitXray(was string) {
 // apply — применить узлы и списки. Под opMu.
 // Пока xsub ни разу не управлял Xray и узлов нет, конфиги не трогаем.
 func (a *App) apply(nodes []Node, reason string, force bool) error {
+	_, err := a.applyNodes(nodes, reason, force)
+	return err
+}
+
+// applyNodes — то же, что apply, но сообщает и то, как изменения дошли до ядра.
+func (a *App) applyNodes(nodes []Node, reason string, force bool) (applyKind, error) {
+	// До чтения: правка, сделанная во время применения, будет замечена позже.
+	foreign := foreignSum(a.c)
+	a.mu.Lock()
+	a.foreign = foreign
+	a.mu.Unlock()
 	env, err := scanEnv(a.c)
 	if err != nil {
-		return err
+		return applyNone, err
 	}
 	fbs, fbWarns := fallbackNodes(a.c, env.Sockopt(a.c))
 	if !force && len(nodes) == 0 && len(fbs) == 0 && !managed(a.c) {
@@ -267,7 +287,7 @@ func (a *App) apply(nodes []Node, reason string, force bool) error {
 		a.mu.Unlock()
 		a.w.setNodes(nil, nil, nil)
 		a.pendingApply.Store(false) // применять нечего и нечего было
-		return nil
+		return applyNone, nil
 	}
 	good, bad := validateNodes(a.c, append(append([]Node(nil), nodes...), fbs...))
 	bad = append(fbWarns, bad...)
@@ -285,8 +305,10 @@ func (a *App) apply(nodes []Node, reason string, force bool) error {
 			nodes = append(nodes, n)
 		}
 	}
+	groups, _ := loadGroups(a.c)
+	assignTestPorts(a.c, len(groups), nodes, fbs)
 	was := xrayStartTime(a.c) // до перезапуска: по смене отпечатка settle узнает новое ядро
-	changed, err := applyConfig(a.c, env, nodes, fbs, reason)
+	kind, err := applyConfig(a.c, env, nodes, fbs, reason)
 	a.mu.Lock()
 	if err != nil {
 		a.applyErr = err.Error()
@@ -297,19 +319,21 @@ func (a *App) apply(nodes []Node, reason string, force bool) error {
 	a.mu.Unlock()
 	if err != nil {
 		lg.Printf("конфиг не применён (%s): %v", reason, err)
-		return err
+		return applyNone, err
 	}
 	a.pendingApply.Store(false) // конфиг теперь отражает сохранённые файлы
 	a.rememberWritten()
-	groups, _ := loadGroups(a.c)
 	a.w.setNodes(nodes, fbs, targetDefs(a.c, nodes, groups))
+	if kind == applyHot {
+		a.w.reassert()
+	}
 	if rs, _, err := readRouting(a.c); err == nil {
 		a.mu.Lock()
 		a.listWarns = rs.Warnings
 		a.mu.Unlock()
 	}
-	a.scheduleSettle(reason, changed && len(nodes) > 0, was)
-	return nil
+	a.scheduleSettle(reason, kind == applyRestart && len(nodes) > 0, was)
+	return kind, nil
 }
 
 // rememberWritten запоминает содержимое файлов xsub, чтобы заметить, если их кто-то заменит.
@@ -733,12 +757,14 @@ func (a *App) saveGroups(gs []Group, lists map[string]string, apply bool) error 
 	if err := writeStateFile(a.c.path(groupsFile), b); err != nil {
 		return err
 	}
+	var created []string // пустые списки новых групп: при откате убрать
 	for _, g := range gs {
 		if _, ok := lists[g.ID]; ok {
 			continue // содержимое пришло в запросе
 		}
 		if _, err := os.Stat(a.c.path(groupListName(g.ID))); err != nil {
 			_ = os.WriteFile(a.c.path(groupListName(g.ID)), []byte("# Домены этой группы, формат как в vpn.txt\n"), 0o600)
+			created = append(created, g.ID)
 		}
 	}
 	for id, text := range lists {
@@ -747,12 +773,17 @@ func (a *App) saveGroups(gs []Group, lists map[string]string, apply bool) error 
 			return err
 		}
 	}
-	for _, g := range old {
-		if !keep[g.ID] {
-			_ = os.Remove(a.c.path(groupListName(g.ID)))
+	// Списки удалённых групп стираем, только когда откат уже невозможен: иначе
+	// группа после неудачного применения вернулась бы с пустым списком.
+	dropLists := func() {
+		for _, g := range old {
+			if !keep[g.ID] {
+				_ = os.Remove(a.c.path(groupListName(g.ID)))
+			}
 		}
 	}
 	if !apply {
+		dropLists()
 		a.pendingApply.Store(true)
 		lg.Printf("группы сохранены: %d (без применения)", len(gs))
 		return nil
@@ -769,8 +800,12 @@ func (a *App) saveGroups(gs []Group, lists map[string]string, apply bool) error 
 				_ = writeAtomicMode(a.c.path(groupListName(id)), ob, 0o600)
 			}
 		}
+		for _, id := range created {
+			_ = os.Remove(a.c.path(groupListName(id)))
+		}
 		return err
 	}
+	dropLists()
 	lg.Printf("группы сохранены: %d", len(gs))
 	return nil
 }
@@ -793,21 +828,29 @@ func newGroupID(gs []Group) string {
 	}
 }
 
+// updateGeo скачивает geo-файлы и внешние списки (force=false — только отсутствующие)
+// и применяет всё одним разом: раз в сутки обновляется и то и другое, и применять
+// по отдельности значило бы перезапустить Xray дважды подряд. Скачивание идёт без
+// opMu, под ним только применение.
 func (a *App) updateGeo(ctx context.Context, force bool) {
 	a.fetchMu.Lock()
 	defer a.fetchMu.Unlock()
-	a.updateGeoFiles(ctx, force)
-	a.updateRemotes(ctx, force)
-}
-
-// updateRemotes обновляет внешние списки (force=false — только отсутствующие) и применяет,
-// если что-то изменилось. Скачивание идёт без opMu, под ним только применение. Под fetchMu.
-func (a *App) updateRemotes(ctx context.Context, force bool) {
-	rs, _, err := readRouting(a.c)
-	if err != nil {
+	geo := a.fetchGeoFiles(ctx, force)
+	lists := a.fetchRemotes(ctx, force)
+	if len(geo) == 0 && !lists {
 		return
 	}
-	changed := false
+	opMu.Lock()
+	defer opMu.Unlock()
+	a.applyDownloads(geo, lists)
+}
+
+// fetchRemotes обновляет внешние списки; true — что-то изменилось. Под fetchMu.
+func (a *App) fetchRemotes(ctx context.Context, force bool) (changed bool) {
+	rs, _, err := readRouting(a.c)
+	if err != nil {
+		return false
+	}
 	for _, u := range rs.Remotes {
 		p := remotePath(a.c, u)
 		old, oerr := os.ReadFile(p)
@@ -822,21 +865,13 @@ func (a *App) updateRemotes(ctx context.Context, force bool) {
 			changed = true
 		}
 	}
-	if !changed || !managed(a.c) {
-		return
-	}
-	a.mu.Lock()
-	nodes := a.nodes
-	a.mu.Unlock()
-	opMu.Lock()
-	defer opMu.Unlock()
-	_ = a.apply(nodes, "обновлены внешние списки", false)
+	return changed
 }
 
-// updateGeoFiles: при force=false качает только отсутствующие файлы. Скачивание идёт
-// без opMu, под ним только проверка конфига и перезапуск Xray. Под fetchMu.
-func (a *App) updateGeoFiles(ctx context.Context, force bool) {
-	var changed, errs []string
+// fetchGeoFiles качает geo-файлы и возвращает пути изменившихся; прежняя версия
+// остаётся рядом в .bak. Под fetchMu.
+func (a *App) fetchGeoFiles(ctx context.Context, force bool) (changed []string) {
+	var errs []string
 	for _, g := range a.c.Geo.Files {
 		p := filepath.Join(a.c.Xray.AssetDir, g.Name)
 		old, oerr := os.ReadFile(p)
@@ -871,27 +906,58 @@ func (a *App) updateGeoFiles(ctx context.Context, force bool) {
 	if len(errs) > 0 {
 		lg.Printf("geo-файлы: %s", geoAtErrs)
 	}
-	if len(changed) == 0 {
-		return
+	if len(changed) > 0 {
+		geoCache.reset() // файлы реально заменены — кэш категорий больше про них врёт
 	}
-	geoCache.reset() // файлы реально заменены — кэш категорий больше про них врёт
-	if xrayStartTime(a.c) == "" {
-		return
-	}
-	opMu.Lock()
-	defer opMu.Unlock()
-	if err := xrayTest(a.c, a.c.Xray.ConfDir); err != nil {
-		lg.Printf("новые geo-файлы не прошли проверку, возвращаю старые: %v", err)
-		for _, p := range changed {
-			if b, e := os.ReadFile(p + ".bak"); e == nil {
-				_ = writeAtomic(p, b)
+	return changed
+}
+
+// applyDownloads применяет скачанное: geo — пути изменившихся geo-файлов, lists —
+// изменились внешние списки. Ядро перезапускается не больше одного раза, а ради
+// geo-файлов — только если на них ссылается хоть один конфиг. Под opMu.
+func (a *App) applyDownloads(geo []string, lists bool) {
+	inUse := func() bool {
+		used := usedGeo(a.c)
+		for _, p := range geo {
+			if used[strings.ToLower(filepath.Base(p))] {
+				return true
 			}
 		}
+		return false
+	}
+	if inUse() && xrayStartTime(a.c) != "" {
+		if err := xrayTest(a.c, a.c.Xray.ConfDir); err != nil {
+			lg.Printf("новые geo-файлы не прошли проверку, возвращаю старые: %v", err)
+			for _, p := range geo {
+				if b, e := os.ReadFile(p + ".bak"); e == nil {
+					_ = writeAtomic(p, b)
+				}
+			}
+			geoCache.reset()
+			geo = nil
+		}
+	}
+	kind := applyNone
+	if lists && managed(a.c) {
+		a.mu.Lock()
+		nodes := a.nodes
+		a.mu.Unlock()
+		kind, _ = a.applyNodes(nodes, "обновлены внешние списки", false) // ошибка уже в журнале
+	}
+	// Конфиг, который ссылается на обновлённый файл, на ходу не применяется
+	// (см. hotApply), так что после applyRestart новые файлы уже прочитаны.
+	if len(geo) == 0 || kind == applyRestart || xrayStartTime(a.c) == "" {
 		return
 	}
-	lg.Printf("geo-файлы обновлены: %d — перезапускаю Xray", len(changed))
+	if !inUse() {
+		lg.Printf("geo-файлы обновлены: %d — конфиги на них не ссылаются, Xray не перезапускаю", len(geo))
+		return
+	}
+	lg.Printf("geo-файлы обновлены: %d — перезапускаю Xray", len(geo))
 	was := xrayStartTime(a.c)
+	coreRestarting(a.c, was)
 	if err := restartXray(a.c); err != nil {
+		coreForget()
 		lg.Printf("ошибка перезапуска: %v", err)
 		return
 	}
@@ -924,7 +990,7 @@ func (a *App) heal() {
 	r, _ := os.ReadFile(filepath.Join(a.c.Xray.ConfDir, routingFile))
 	x, _ := os.ReadFile(filepath.Join(a.c.Xray.ConfDir, xsubFile))
 	a.mu.Lock()
-	w := a.written
+	w, foreign := a.written, a.foreign
 	nodes := a.nodes
 	a.mu.Unlock()
 	if w[0] != nil && (!bytes.Equal(r, w[0]) || !bytes.Equal(x, w[1])) {
@@ -932,7 +998,18 @@ func (a *App) heal() {
 		_ = a.apply(nodes, "восстановление конфига", false)
 		return
 	}
-	// 2. Ядро Xray не запущено (упало или XKeen остановился). Если запущен mihomo — это выбор пользователя.
+	// 2. Изменились остальные конфиги. Конфиг xsub на них опирается (тег прямого
+	// outbound'а, метка sockopt, входы): если из 04_outbounds.json исчез direct,
+	// правила ссылались бы на несуществующий outbound. Одна попытка на изменение —
+	// следующую apply сделает, когда файлы поменяются снова.
+	if w[0] != nil && foreign != "" && foreignSum(a.c) != foreign {
+		lg.Printf("изменились другие конфиги Xray — проверяю, подходит ли к ним конфиг xsub")
+		if err := a.apply(nodes, "изменились другие конфиги Xray", false); err != nil {
+			a.w.say("heal", "heal", fmt.Sprintf("другие конфиги Xray изменены, и конфиг xsub к ним не подошёл: %v", err))
+		}
+		return
+	}
+	// 3. Ядро Xray не запущено (упало или XKeen остановился). Если запущен mihomo — это выбор пользователя.
 	if !a.c.Watch.RestartXray || xrayStartTime(a.c) != "" {
 		a.mu.Lock()
 		a.xrayGone = 0
@@ -952,18 +1029,12 @@ func (a *App) heal() {
 	a.w.say("heal", "heal", "ядро Xray не запущено уже 3 минуты — перезапускаю XKeen")
 	a.mu.Lock()
 	a.xrayGone = 0
-	before := a.written
 	a.mu.Unlock()
 	// Ядро могли обновить, и прежний конфиг ему уже не годится (Xray 26.12.22
 	// не стартовал на вложенной форме outbound). Сначала пересобираем конфиг под
 	// установленное ядро: если он изменился, apply уже перезапустил XKeen сам.
-	if err := a.apply(nodes, "ядро Xray не запущено", false); err == nil {
-		a.mu.Lock()
-		after := a.written
-		a.mu.Unlock()
-		if !bytes.Equal(before[0], after[0]) || !bytes.Equal(before[1], after[1]) {
-			return
-		}
+	if kind, err := a.applyNodes(nodes, "ядро Xray не запущено", false); err == nil && kind == applyRestart {
+		return
 	}
 	if err := restartXray(a.c); err != nil {
 		lg.Printf("перезапуск не удался: %v", err)

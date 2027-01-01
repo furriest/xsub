@@ -54,6 +54,7 @@ func restartXray(c *Config) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	out, err := runRestartCmd(ctx, c.Xray.RestartCmd)
+	forgetProcStamps()
 	if err != nil {
 		return fmt.Errorf("%s: %v\n%s", c.Xray.RestartCmd, err, tail(out, 6))
 	}
@@ -166,15 +167,16 @@ func restoreOriginals(c *Config) error {
 }
 
 // applyConfig генерирует конфиг, проверяет его копию через xray -test и только потом
-// подменяет файлы и перезапускает Xray. Возвращает changed=false, если менять нечего.
+// подменяет файлы. Ядро меняется на ходу (hot.go), а если это невозможно —
+// перезапускается. Возвращает applyNone, если менять нечего.
 // Вызывать под opMu; env (окружение конфигов Xray) передаётся из apply — не перечитывать.
-func applyConfig(c *Config, env Env, nodes, fbs []Node, reason string) (changed bool, err error) {
+func applyConfig(c *Config, env Env, nodes, fbs []Node, reason string) (kind applyKind, err error) {
 	rs, lerrs, err := readRouting(c)
 	if err != nil {
-		return false, err
+		return applyNone, err
 	}
 	if len(lerrs) > 0 {
-		return false, fmt.Errorf("ошибки в списках:\n%s", strings.Join(lerrs, "\n"))
+		return applyNone, fmt.Errorf("ошибки в списках:\n%s", strings.Join(lerrs, "\n"))
 	}
 	// Обычно узлы уже прошли validateNodes в нужной форме; повторное приведение
 	// ничего не стоит и не даёт записать в конфиг форму, на которой ядро не стартует.
@@ -182,20 +184,20 @@ func applyConfig(c *Config, env Env, nodes, fbs []Node, reason string) (changed 
 	nodes, fbs = withOutboundForm(nodes, flat), withOutboundForm(fbs, flat)
 	routing, xsub, err := generate(c, env, nodes, fbs, rs)
 	if err != nil {
-		return false, err
+		return applyNone, err
 	}
 	rPath := filepath.Join(c.Xray.ConfDir, routingFile)
 	xPath := filepath.Join(c.Xray.ConfDir, xsubFile)
 	oldR, _ := os.ReadFile(rPath)
 	oldX, _ := os.ReadFile(xPath)
 	if bytes.Equal(oldR, routing) && bytes.Equal(oldX, xsub) {
-		return false, nil
+		return applyNone, nil
 	}
 
 	// Проверка во временной копии папки конфигов.
 	tmp, err := os.MkdirTemp("", "xsub-test-")
 	if err != nil {
-		return false, err
+		return applyNone, err
 	}
 	defer os.RemoveAll(tmp)
 	files, _ := filepath.Glob(filepath.Join(c.Xray.ConfDir, "*.json"))
@@ -206,21 +208,22 @@ func applyConfig(c *Config, env Env, nodes, fbs []Node, reason string) (changed 
 		}
 		b, err := os.ReadFile(f)
 		if err != nil {
-			return false, err
+			return applyNone, err
 		}
 		if err := os.WriteFile(filepath.Join(tmp, base), b, 0o600); err != nil {
-			return false, err
+			return applyNone, err
 		}
 	}
 	_ = os.WriteFile(filepath.Join(tmp, routingFile), routing, 0o600)
 	_ = os.WriteFile(filepath.Join(tmp, xsubFile), xsub, 0o600)
 	if err := xrayTest(c, tmp); err != nil {
-		return false, err
+		return applyNone, err
 	}
 
 	if err := saveOriginals(c); err != nil {
-		return false, fmt.Errorf("не удалось сохранить исходные конфиги: %v", err)
+		return applyNone, fmt.Errorf("не удалось сохранить исходные конфиги: %v", err)
 	}
+	base := coreBase(c) // до записи: сверяется со временем файлов
 	bdir := c.path("backup")
 	if len(oldR) > 0 {
 		_ = os.WriteFile(filepath.Join(bdir, routingFile), oldR, 0o600)
@@ -229,19 +232,27 @@ func applyConfig(c *Config, env Env, nodes, fbs []Node, reason string) (changed 
 		_ = os.WriteFile(filepath.Join(bdir, xsubFile), oldX, 0o600)
 	}
 	if err := writeAtomic(xPath, xsub); err != nil {
-		return false, err
+		return applyNone, err
 	}
 	if err := writeAtomic(rPath, routing); err != nil {
-		return false, err
+		return applyNone, err
 	}
-	lg.Printf("конфиг Xray обновлён (%s), узлов: %d, резервов: %d — перезапускаю Xray", reason, len(nodes), len(fbs))
+	what := fmt.Sprintf("конфиг Xray обновлён (%s), узлов: %d, резервов: %d", reason, len(nodes), len(fbs))
+	herr := hotApply(c, base, oldR, oldX, routing, xsub)
+	if herr == nil {
+		lg.Printf("%s — применён без перезапуска Xray", what)
+		return applyHot, nil
+	}
+	lg.Printf("%s — перезапускаю Xray (%v)", what, herr)
+	coreRestarting(c, xrayStartTime(c))
 	if err := restartXray(c); err != nil {
 		lg.Printf("ошибка перезапуска: %v — возвращаю прежний конфиг", err)
+		coreForget()
 		restoreFiles(c, oldR, oldX)
 		_ = restartXray(c)
-		return false, err
+		return applyNone, err
 	}
-	return true, nil
+	return applyRestart, nil
 }
 
 func restoreFiles(c *Config, oldR, oldX []byte) {

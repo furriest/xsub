@@ -24,7 +24,9 @@ func TestDefaultConfigMatchesInitTemplate(t *testing.T) {
 	}
 	got.dir = ""      // loadConfig проставляет путь к конфигу — на сравнение не влияет
 	got.Password = "" // в шаблон подставляется случайный пароль — не часть дефолтов
-	if want := defaultConfig(); !reflect.DeepEqual(got, want) {
+	want := defaultConfig()
+	want.Watch.BackupTestURLs = []string{defaultBackupURL} // подставляет loadConfig
+	if !reflect.DeepEqual(got, want) {
 		t.Errorf("defaultConfigJSON (main.go) и defaultConfig() (config.go) разошлись:\n got: %+v\nwant: %+v", got, want)
 	}
 }

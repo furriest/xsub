@@ -47,6 +47,7 @@ func latencyLabel(ms int) string {
 
 // selectNode подбирает рабочий узел для цели. Вызывать под opMu.
 func (w *Watcher) selectNode(t *Target, reason string) {
+	defer w.syncPins() // автовыбор снимает ручной
 	w.mu.Lock()
 	t.lastSelect = time.Now()
 	w.mu.Unlock()
@@ -403,6 +404,7 @@ func (w *Watcher) pin(targetID, tag string) error {
 	t.Active, t.Pinned, t.Fails, t.Down = tag, true, 0, false
 	n.BadUntil, n.LastErr = time.Time{}, ""
 	w.mu.Unlock()
+	w.syncPins()
 	w.say("", "info", fmt.Sprintf("вручную выбран «%s»%s", n.Name, t.where()))
 	return nil
 }
@@ -446,14 +448,46 @@ func (w *Watcher) selectMissing(reason string) {
 func (w *Watcher) repin(reason string) {
 	for _, t := range w.allTargets() {
 		w.mu.Lock()
-		active := t.Active
+		active, pinned := t.Active, t.Pinned
 		w.mu.Unlock()
 		if active != "" && w.override(t.Balancer, active) == nil {
-			time.Sleep(2 * time.Second)
+			time.Sleep(retestDelay)
 			if w.realTest(t.ProbePort) == nil {
+				continue
+			}
+			// Роутер только что включили, связи с провайдером ещё нет: узел не
+			// виноват, и выбор (особенно ручной) терять не за что. Тик проверит снова.
+			if !w.internetOK() {
+				continue
+			}
+			// Ручной выбор одной неудачной проверкой не снимаем.
+			if pinned && w.realTest(t.ProbePort) == nil {
 				continue
 			}
 		}
 		w.selectNode(t, reason)
+	}
+}
+
+// reassert возвращает закрепления сразу после смены правил на ходу: вместе с
+// правилами ядро пересоздаёт балансировщики. Под opMu.
+func (w *Watcher) reassert() {
+	failed := false
+	for _, t := range w.allTargets() {
+		w.mu.Lock()
+		active := t.Active
+		w.mu.Unlock()
+		if active == "" {
+			continue
+		}
+		if err := w.override(t.Balancer, active); err != nil {
+			lg.Printf("не удалось закрепить узел%s: %v", t.where(), err)
+			failed = true
+		}
+	}
+	if failed {
+		w.mu.Lock()
+		w.xrayStart = "" // как после перезапуска: закрепит подбор или ближайший тик
+		w.mu.Unlock()
 	}
 }
